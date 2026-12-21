@@ -647,6 +647,120 @@ describe("FHIRPath validator visitor", () => {
         });
     });
 
+    // What the checker reports, and the type of the result.
+    const check = (expression: string, contextType: string) => {
+        const r = validateFhirpathExpression(expression, { fhirVersion: "r4", contextType });
+        return { codes: r.diagnostics.map((d) => [d.code, d.expression]), type: r.expectedReturnType };
+    };
+
+    describe("type argument of ofType(), as() and is()", () => {
+        it.each([
+            ["value.ofType(Quantity).value", "decimal"],
+            ["value.ofType(FHIR.Quantity).value", "decimal"],
+            ["value.ofType(`Quantity`).value", "decimal"],
+            ["value.ofType(String)", "string"],
+            ["1.is(Integer)", "boolean"],
+            // fhirpath.js keeps the FHIR primitive's own elements.
+            ["value.ofType(String).extension", ""],
+        ])("accepts %s", (expression, type) => {
+            expect(check(expression, "Observation")).toEqual({ codes: [], type });
+        });
+
+        it.each([
+            ["value.ofType(Quantty)", "Quantty"],
+            ["value.as(Quantty)", "Quantty"],
+            ["value.is(Quantty)", "Quantty"],
+            ["value.ofType(Foo.Quantity)", "Foo.Quantity"],
+        ])("reports the unknown type in %s", (expression, name) => {
+            expect(check(expression, "Observation").codes).toEqual([["unknown-type", name]]);
+        });
+    });
+
+    // Each result is the one fhirpath.js 4.10.1 and 5.0.0 give.
+    describe("what the arguments of coalesce() and defineVariable() read", () => {
+        it.each([
+            "name.first().coalesce(family, given)",
+            "name.first().coalesce(active = true, false)",
+            "name.first().coalesce((active = true).not())",
+            "name.first().coalesce(active is boolean)",
+            "name.first().coalesce($this.active)",
+            "name.first().coalesce(where(use = 'official').family)",
+            "name.first().coalesce(iif(use = 'official', 1, 2))",
+            "name.first().select(coalesce(use = 'official', false))",
+            "name.first().defineVariable('x', use = 'official').select(%x)",
+        ])("accepts %s", (expression) => {
+            expect(check(expression, "Patient").codes).toEqual([]);
+        });
+
+        it.each([
+            ["name.first().coalesce(active, false)", "active"],
+            ["name.first().coalesce(use = 'official', false)", "use"],
+            ["name.first().coalesce(family is string)", "family"],
+            ["name.first().coalesce(iif(active = true, 1, 2))", "active"],
+            ["name.first().defineVariable('x', active = true)", "active"],
+        ])("reports the wrong name in %s", (expression, name) => {
+            expect(check(expression, "Patient").codes).toEqual([["prop-not-found", name]]);
+        });
+    });
+
+    describe("repeat()", () => {
+        it("reports a variable used before it is defined", () => {
+            const expression = "repeat(item.where(linkId = %x).defineVariable('x', linkId))";
+            expect(check(expression, "QuestionnaireResponse").codes).toEqual([["env-var-unknown", "%x"]]);
+        });
+
+        it("accepts a variable defined before it is used", () => {
+            const expression = "repeat(item.defineVariable('x', linkId).where(%x = '1'))";
+            expect(check(expression, "QuestionnaireResponse").codes).toEqual([]);
+        });
+    });
+
+    describe("narrowing to a type", () => {
+        it.each([
+            ["Patient", "name.where($this is Address).city", "city"],
+            ["Patient", "HumanName.family", "HumanName"],
+            ["Patient", "name.Address.city", "Address"],
+        ])("reports a type that the input of %s cannot have: %s", (context, expression, name) => {
+            expect(check(expression, context).codes).toEqual([["prop-not-found", name]]);
+        });
+
+        it.each([
+            ["Bundle", "entry.resource.where(resourceType = 'Patient').birthDate"],
+            ["Bundle", "entry.resource.Observation.status"],
+            ["Observation", "value.where($this is Quantity).unit"],
+            ["Observation", "value.where($this is Age).unit"],
+            // A server can answer a search with an OperationOutcome.
+            ["Observation", "$this.where(resourceType = 'OperationOutcome').issue"],
+        ])("accepts a type that the input of %s can have: %s", (context, expression) => {
+            expect(check(expression, context).codes).toEqual([]);
+        });
+    });
+
+    describe("FHIR's own functions", () => {
+        it.each([
+            "extension()",
+            "extension('a', 'b')",
+            "gender.hasValue(1)",
+            "maritalStatus.memberOf()",
+            "name.slice('a')",
+            "managingOrganization.resolve(1)",
+        ])("reports the wrong number of arguments in %s", (expression) => {
+            expect(check(expression, "Patient").codes.map(([code]) => code)).toEqual(["func-arity"]);
+        });
+
+        it.each([
+            "extension('http://example.org/x')",
+            "gender.hasValue()",
+            "maritalStatus.memberOf('http://example.org/vs')",
+            "maritalStatus.subsumes(maritalStatus.coding.first())",
+            "name.slice('http://example.org/sd', 'official')",
+            "checkModifiers()",
+            "checkModifiers('a', 'b')",
+        ])("accepts %s", (expression) => {
+            expect(check(expression, "Patient").codes).toEqual([]);
+        });
+    });
+
     describe("parity with the legacy fhirpath.js tree", () => {
         // When stripped of ReturnType + position info, the validator's typed
         // AST must produce the same tree shape (ExpressionType + Name +
@@ -661,6 +775,7 @@ describe("FHIRPath validator visitor", () => {
             "Patient.name.exists()",
             "1 + 2 * 3",
             "%resource.id",
+            "contained.ofType(FHIR.Patient).name",
         ];
         for (const expr of samples) {
             it(`matches legacy AST for: ${expr}`, () => {

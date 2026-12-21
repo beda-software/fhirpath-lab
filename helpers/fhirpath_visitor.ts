@@ -258,31 +258,25 @@ const UNKNOWN_VALUE: FhirPathValue = Object.freeze({ types: [UNKNOWN_TYPE], isCo
 /** FHIR's additions to FHIRPath (https://hl7.org/fhir/fhirpath.html#functions).
  *  `extension` and `resolve` get their result in computeFunctionResultType. */
 const FHIR_FUNCTIONS_BY_NAME: ReadonlyMap<string, FunctionDef> = new Map(
-    Object.entries({
-        extension: "collection",
-        hasValue: "Boolean",
-        getValue: "",
-        resolve: "collection",
-        elementDefinition: "ElementDefinition",
-        slice: "collection",
-        checkModifiers: "collection",
-        conformsTo: "Boolean",
-        memberOf: "Boolean",
-        subsumes: "Boolean",
-        subsumedBy: "Boolean",
-        htmlChecks: "Boolean",
-        weight: "Decimal",
-        ordinal: "Decimal",
-    }).map(([functionName, returnType]): [string, FunctionDef] => [
+    Object.entries<[returnType: string, ...args: FunctionArgumentDef[]]>({
+        extension: ["collection", { name: "url", type: "String" }],
+        hasValue: ["Boolean"],
+        getValue: [""],
+        resolve: ["collection"],
+        elementDefinition: ["ElementDefinition"],
+        slice: ["collection", { name: "structure", type: "String" }, { name: "name", type: "String" }],
+        // R4 takes any number of modifiers, R5 one.
+        checkModifiers: ["collection", { name: "modifier", type: "String", optional: true, variableArgs: true }],
+        conformsTo: ["Boolean", { name: "structure", type: "String" }],
+        memberOf: ["Boolean", { name: "valueset", type: "String" }],
+        subsumes: ["Boolean", { name: "code", type: "Coding | CodeableConcept" }],
+        subsumedBy: ["Boolean", { name: "code", type: "Coding | CodeableConcept" }],
+        htmlChecks: ["Boolean"],
+        weight: ["Decimal"],
+        ordinal: ["Decimal"],
+    }).map(([functionName, [returnType, ...args]]): [string, FunctionDef] => [
         functionName,
-        {
-            category: "FHIR",
-            functionName,
-            arguments: [{ name: "argument", type: "value", optional: true, variableArgs: true }],
-            returnType,
-            inputTypes: [],
-            typeMapping: [],
-        },
+        { category: "FHIR", functionName, arguments: args, returnType, inputTypes: [], typeMapping: [] },
     ]),
 );
 
@@ -736,15 +730,15 @@ class FhirPathExpressionVisitor {
         if (ctx instanceof InvocationExpressionContext) return this.visitInvocationExpression(ctx, input);
         if (ctx instanceof IndexerExpressionContext) return this.visitIndexer(ctx, input);
         if (ctx instanceof PolarityExpressionContext) return this.visitPolarity(ctx, input);
-        if (ctx instanceof MultiplicativeExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "MultiplicativeExpression");
-        if (ctx instanceof AdditiveExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "AdditiveExpression");
-        if (ctx instanceof UnionExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), "|", "UnionExpression");
-        if (ctx instanceof InequalityExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "InequalityExpression");
-        if (ctx instanceof EqualityExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "EqualityExpression");
-        if (ctx instanceof MembershipExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "MembershipExpression");
-        if (ctx instanceof AndExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), "and", "AndExpression");
-        if (ctx instanceof OrExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "OrExpression");
-        if (ctx instanceof ImpliesExpressionContext) return this.visitBinaryOp(ctx, input, ctx.expression(0), ctx.expression(1), "implies", "ImpliesExpression");
+        if (ctx instanceof MultiplicativeExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "MultiplicativeExpression");
+        if (ctx instanceof AdditiveExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "AdditiveExpression");
+        if (ctx instanceof UnionExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), "|", "UnionExpression");
+        if (ctx instanceof InequalityExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "InequalityExpression");
+        if (ctx instanceof EqualityExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "EqualityExpression");
+        if (ctx instanceof MembershipExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "MembershipExpression");
+        if (ctx instanceof AndExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), "and", "AndExpression");
+        if (ctx instanceof OrExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), this.opSymbol(ctx, 1), "OrExpression");
+        if (ctx instanceof ImpliesExpressionContext) return this.visitBinaryOp(ctx, ctx.expression(0), ctx.expression(1), "implies", "ImpliesExpression");
         if (ctx instanceof TypeExpressionContext) return this.visitTypeExpression(ctx, input);
 
         // Unknown / unhandled — produce a best-effort placeholder so the tree
@@ -962,12 +956,15 @@ class FhirPathExpressionVisitor {
                     });
                     return { node, value: EMPTY_VALUE };
                 }
-                const value: FhirPathValue = {
-                    types: matching.length > 0 ? matching : [type],
-                    isCollection: input.isCollection,
-                };
-                node.ReturnType = formatValueType(value);
-                return { node, value };
+                if (uncertain || this.canBe(input, type)) {
+                    const value: FhirPathValue = {
+                        types: matching.length > 0 ? matching : [type],
+                        isCollection: input.isCollection,
+                    };
+                    node.ReturnType = formatValueType(value);
+                    return { node, value };
+                }
+                this.lookups.push(lookup);
             }
             if (!uncertain) {
                 this.addDiagnostic({
@@ -1113,9 +1110,23 @@ class FhirPathExpressionVisitor {
                     ? declared[Math.min(i, declared.length - 1)]
                     : undefined;
                 if ((name === "ofType" || name === "as" || name === "is") && i === 0) {
-                    // A type specifier, not an expression.
-                    node.Arguments!.push(attachPosition({ ExpressionType: "TypeSpecifier", Name: argCtx.getText(), ReturnType: "" }, argCtx));
-                    argValues.push(EMPTY_VALUE);
+                    // The argument names a type, so it is not evaluated: keep
+                    // its node, but not what visiting it as a path reports.
+                    const reported = this.diagnostics.length;
+                    const lookedUp = this.lookups.length;
+                    const arg = this.visitExpression(argCtx, this.currentScopeValue());
+                    this.diagnostics.length = reported;
+                    this.lookups.length = lookedUp;
+                    if (!this.typeNamedBy(argCtx)) {
+                        this.addDiagnostic({
+                            severity: "error",
+                            code: "unknown-type",
+                            message: `Unknown type '${argCtx.getText()}'.`,
+                            ...nodeStart(argCtx),
+                        });
+                    }
+                    node.Arguments!.push(arg.node);
+                    argValues.push(arg.value);
                 } else if ((name === "repeat" || name === "repeatAll") && i === 0) {
                     const arg = this.visitRepeatProjection(argCtx, input);
                     node.Arguments!.push(arg.node);
@@ -1132,7 +1143,7 @@ class FhirPathExpressionVisitor {
                     } finally {
                         this.thisStack.pop();
                     }
-                } else if ((name === "defineVariable" && i === 1) || name === "coalesce") {
+                } else if (name === "defineVariable" && i === 1) {
                     // Special case: `defineVariable`'s value expression is
                     // evaluated against the input collection (the LHS of the
                     // chain), not the lexical `$this`. The spec types it as
@@ -1141,7 +1152,17 @@ class FhirPathExpressionVisitor {
                     // input collection. e.g. in
                     // `name.defineVariable('fn', first())` the `first()` operates
                     // on `name` (HumanName), not the root `%context` (Patient).
-                    // coalesce()'s arguments read its target the same way.
+                    this.thisStack.push(input);
+                    try {
+                        const arg = this.visitExpression(argCtx, input);
+                        node.Arguments!.push(arg.node);
+                        argValues.push(arg.value);
+                    } finally {
+                        this.thisStack.pop();
+                    }
+                } else if (name === "coalesce") {
+                    // coalesce()'s arguments read its target too, but keep the
+                    // outer `$this`, which the operands of an operator read.
                     const arg = this.visitExpression(argCtx, input);
                     node.Arguments!.push(arg.node);
                     argValues.push(arg.value);
@@ -1250,10 +1271,12 @@ class FhirPathExpressionVisitor {
     private visitRepeatProjection(ctx: ExpressionContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
         const diagnosticCount = this.diagnostics.length;
         const lookupCount = this.lookups.length;
+        const variables = { ...this.dynamicEnvironmentVariables };
         let level = this.oneItemOf(input);
         for (;;) {
             this.diagnostics.length = diagnosticCount;
             this.lookups.length = lookupCount;
+            this.dynamicEnvironmentVariables = { ...variables };
             this.thisStack.push(level);
             let result: { node: JsonNode; value: FhirPathValue };
             try {
@@ -1265,6 +1288,25 @@ class FhirPathExpressionVisitor {
             if (types.length === level.types.length) return result;
             level = { types, isCollection: false };
         }
+    }
+
+    /** The type that the argument of `ofType()`, `as()` or `is()` names. */
+    private typeNamedBy(ctx: ExpressionContext): TypeModel | undefined {
+        const name = ctx.getText().replace(/`/g, "");
+        return this.provider.lookupByTypeName(name)
+            ?? this.provider.lookupByTypeName(name.replace(/^FHIR\./, ""))
+            ?? this.provider.lookupByTypeName(`System.${name}`);
+    }
+
+    /** True if an item of the value can have the type. A server can answer with
+     *  another resource, such as an OperationOutcome, so any resource can be. */
+    private canBe(value: FhirPathValue, type: TypeModel): boolean {
+        const isResource = (t: TypeModel) => isBaseTypeOf(t, "Resource", this.provider);
+        return value.types.some((t) =>
+            t === UNKNOWN_TYPE
+            || isBaseTypeOf(t, type.TypeName, this.provider)
+            || isBaseTypeOf(type, t.TypeName, this.provider)
+            || (isResource(t) && isResource(type)));
     }
 
     /** The type a `where()` criterion tests for, when it tests nothing else:
@@ -1293,7 +1335,7 @@ class FhirPathExpressionVisitor {
                 return { ...input, isCollection: true };
             case "where": {
                 const tested = this.typeTestedBy(argCtxs[0]);
-                if (tested) return { types: [tested], isCollection: true };
+                if (tested && this.canBe(input, tested)) return { types: [tested], isCollection: true };
                 // An entry chosen by search.mode need not hold the searched
                 // type, so go back to the plain Bundle entry.
                 const entry = this.provider.lookupByTypeName("bundle_entry");
@@ -1347,12 +1389,12 @@ class FhirPathExpressionVisitor {
                     const t = this.provider.lookupByTypeName("System.Boolean");
                     return { types: t ? [t] : [], isCollection: false };
                 }
-                const typeArg = argCtxs[0]?.getText();
-                if (typeArg) {
-                    const tm = this.provider.lookupByTypeName(typeArg) ?? this.provider.lookupByTypeName(stripNamespacePrefix(typeArg));
-                    if (tm) return { types: [tm], isCollection: name === "ofType" };
-                }
-                return UNKNOWN_VALUE;
+                const tm = argCtxs[0] && this.typeNamedBy(argCtxs[0]);
+                if (!tm) return UNKNOWN_VALUE;
+                const value: FhirPathValue = { types: [tm], isCollection: name === "ofType" };
+                // A FHIR primitive passes as its System type, and keeps its
+                // own elements, such as `extension`.
+                return tm.TypeName.startsWith("System.") ? orUnknown(value) : value;
             }
             case "descendants":
                 return { ...UNKNOWN_VALUE, isCollection: true };
@@ -1483,16 +1525,17 @@ class FhirPathExpressionVisitor {
         return { node, value };
     }
 
+    /** The operands of an operator read `$this`, not the operator's input. The
+     *  two differ only in an argument of coalesce(). */
     private visitBinaryOp(
         ctx: ExpressionContext,
-        input: FhirPathValue,
         leftCtx: ExpressionContext,
         rightCtx: ExpressionContext,
         op: string,
         nodeType: string,
     ): { node: JsonNode; value: FhirPathValue } {
-        const left = this.visitExpression(leftCtx, input);
-        const right = this.visitExpression(rightCtx, input);
+        const left = this.visitExpression(leftCtx, this.currentScopeValue());
+        const right = this.visitExpression(rightCtx, this.currentScopeValue());
         const overloads = (operationsByName[op] ?? []).filter((o) => !!o.leftArgument && o.leftArgument !== "None");
         let resultTypeName: string | undefined;
         if (overloads.length > 0) {
@@ -1539,7 +1582,7 @@ class FhirPathExpressionVisitor {
     }
 
     private visitTypeExpression(ctx: TypeExpressionContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
-        const inner = this.visitExpression(ctx.expression(), input);
+        const inner = this.visitExpression(ctx.expression(), this.currentScopeValue());
         // Find which token: 'is' or 'as'
         const op = ctx.children?.find((c) => c.getText?.() === "is" || c.getText?.() === "as")?.getText?.() ?? "is";
         const typeSpec = ctx.getTypedRuleContext(TypeSpecifierContext, 0) as TypeSpecifierContext | null;
