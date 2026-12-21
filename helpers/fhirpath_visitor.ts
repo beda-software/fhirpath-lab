@@ -141,6 +141,52 @@ export interface FhirPathValue {
     types: TypeModel[];
     /** True if the value can be a collection of more than one item. */
     isCollection: boolean;
+    /** The choice element the types come from, e.g. `Observation.value[x]`. */
+    choice?: string;
+}
+
+/** A possible type that is not known. A value lists it beside its known types,
+ *  so filters, unions and variables carry the uncertainty on. A value with no
+ *  types at all is an empty collection: `{}`, or a path already reported. */
+export const UNKNOWN_TYPE: TypeModel = Object.freeze({ TypeName: "?", Elements: [] }) as TypeModel;
+
+/** Types whose value can have elements the model does not list: the abstract
+ *  types, which stand for any of their subtypes, and System.Quantity, whose
+ *  `value` and `unit` engines supply. */
+const OPEN_TYPE_NAMES: ReadonlySet<string> = new Set([
+    UNKNOWN_TYPE.TypeName,
+    "Base",
+    "Element",
+    "BackboneElement",
+    "DataType",
+    "BackboneType",
+    "PrimitiveType",
+    "Resource",
+    "DomainResource",
+    "CanonicalResource",
+    "MetadataResource",
+    "System.Quantity",
+]);
+
+/** One element name in the expression, looked up on every possible input type. */
+export interface ElementLookup {
+    /** "input-type": the first step names a resource type the input cannot be. */
+    kind: "element" | "input-type";
+    name: string;
+    /** Character offset (0-based) and length of the name as written. */
+    position: number;
+    length: number;
+    /** The input types that have the element, and those that do not. */
+    foundOn: TypeModel[];
+    missingOn: TypeModel[];
+    /** True if a possible input type is not known, or is too general to tell. */
+    uncertain: boolean;
+    /** True if the name is looked up on the expression's own input. */
+    onInput: boolean;
+    /** The environment variable the name directly follows, without the `%`. */
+    reference?: string;
+    /** The choice element the input comes from, e.g. `Observation.value[x]`. */
+    choice?: string;
 }
 
 /** Lookup hooks for the visitor. The dictionaries are version-specific and are
@@ -198,11 +244,56 @@ export interface VisitorResult {
     diagnostics: Diagnostic[];
     /** Syntax errors from the parser (always emitted before semantic checks). */
     syntaxErrors: Diagnostic[];
+    /** The value of the whole expression, as type objects. */
+    returnValue: FhirPathValue;
+    /** Every element name that was looked up, in evaluation order. */
+    lookups: ElementLookup[];
 }
 
 // ---- Internal helpers ------------------------------------------------------
 
 const EMPTY_VALUE: FhirPathValue = Object.freeze({ types: [], isCollection: false });
+const UNKNOWN_VALUE: FhirPathValue = Object.freeze({ types: [UNKNOWN_TYPE], isCollection: false });
+
+/** FHIR's additions to FHIRPath (https://hl7.org/fhir/fhirpath.html#functions).
+ *  `extension` and `resolve` get their result in computeFunctionResultType. */
+const FHIR_FUNCTIONS_BY_NAME: ReadonlyMap<string, FunctionDef> = new Map(
+    Object.entries({
+        extension: "collection",
+        hasValue: "Boolean",
+        getValue: "",
+        resolve: "collection",
+        elementDefinition: "ElementDefinition",
+        slice: "collection",
+        checkModifiers: "collection",
+        conformsTo: "Boolean",
+        memberOf: "Boolean",
+        subsumes: "Boolean",
+        subsumedBy: "Boolean",
+        htmlChecks: "Boolean",
+        weight: "Decimal",
+        ordinal: "Decimal",
+    }).map(([functionName, returnType]): [string, FunctionDef] => [
+        functionName,
+        {
+            category: "FHIR",
+            functionName,
+            arguments: [{ name: "argument", type: "value", optional: true, variableArgs: true }],
+            returnType,
+            inputTypes: [],
+            typeMapping: [],
+        },
+    ]),
+);
+
+function isOpenType(t: TypeModel): boolean {
+    return OPEN_TYPE_NAMES.has(t.TypeName);
+}
+
+/** The value with an unknown type added to its possible types. */
+function orUnknown(v: FhirPathValue): FhirPathValue {
+    return { ...v, types: dedupeTypes([...v.types, UNKNOWN_TYPE]) };
+}
 
 function identifierValue(ctx: IdentifierContext): string {
     const raw = ctx.getText();
@@ -285,6 +376,7 @@ function joinTypeNames(types: TypeModel[]): string {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const t of types) {
+        if (t === UNKNOWN_TYPE) continue;
         const n = displayTypeName(t);
         if (!seen.has(n)) {
             seen.add(n);
@@ -357,7 +449,7 @@ function attachPosition(node: JsonNode, ctx: ParserRuleContext): JsonNode {
  *  - Plain FHIR type names match exactly.
  */
 function specTypeMatches(specName: string, t: TypeModel, provider: ModelProvider): boolean {
-    if (specName === "Any") return true;
+    if (specName === "Any" || t === UNKNOWN_TYPE) return true;
     if (specName === "Complex") return !t.IsPrimitive && !isFhirPrimitiveContainer(t);
     if (specName === "value") return true; // used by some spec fns; means "any single value"
     const target = stripSystemPrefix(t.TypeName);
@@ -431,10 +523,13 @@ function selectOperationOverload(
     right: FhirPathValue | undefined,
     provider: ModelProvider,
 ): { def: OperationDef; result: string } | undefined {
-    const leftNames = left.types.map((t) => systemNameOfFhirPrimitive(t, provider) ?? stripSystemPrefix(t.TypeName));
-    const rightNames = right
-        ? right.types.map((t) => systemNameOfFhirPrimitive(t, provider) ?? stripSystemPrefix(t.TypeName))
-        : [];
+    // An operand with no known type matches every overload.
+    const namesOf = (v: FhirPathValue | undefined): string[] =>
+        (v?.types ?? [])
+            .filter((t) => t !== UNKNOWN_TYPE)
+            .map((t) => systemNameOfFhirPrimitive(t, provider) ?? stripSystemPrefix(t.TypeName));
+    const leftNames = namesOf(left);
+    const rightNames = namesOf(right);
 
     for (const def of overloads) {
         if (!def.leftArgument || def.leftArgument === "None") continue; // unary handled separately
@@ -523,6 +618,10 @@ class FhirPathExpressionVisitor {
     public diagnostics: Diagnostic[] = [];
     public root: JsonNode | undefined;
     public rootValue: FhirPathValue = EMPTY_VALUE;
+    public lookups: ElementLookup[] = [];
+
+    /** The expression's input. Compared by identity to tell a name on it. */
+    private readonly rootInput: FhirPathValue;
 
     /** Stack of `$this` candidate types — pushed when entering a lambda arg. */
     private thisStack: FhirPathValue[] = [];
@@ -538,8 +637,9 @@ class FhirPathExpressionVisitor {
         private readonly provider: ModelProvider,
         private readonly options: VisitorOptions,
     ) {
-        this.thisStack.push(this.contextValue());
-        this.dynamicEnvironmentVariables = { ...(this.options.environmentVariables ?? {}) };
+        this.rootInput = this.contextValue();
+        this.thisStack.push(this.rootInput);
+        this.dynamicEnvironmentVariables = Object.assign(Object.create(null), this.options.environmentVariables);
     }
 
     private contextValue(): FhirPathValue {
@@ -565,7 +665,31 @@ class FhirPathExpressionVisitor {
 
     /** The current lexical scope (`$this`) for argument-expression evaluation. */
     private currentScopeValue(): FhirPathValue {
-        return this.thisStack[this.thisStack.length - 1] ?? this.contextValue();
+        return this.thisStack[this.thisStack.length - 1] ?? this.rootInput;
+    }
+
+    /** One item of the value, as a scoped argument reads it. */
+    private oneItemOf(input: FhirPathValue): FhirPathValue {
+        return input.isCollection ? { ...input, isCollection: false } : input;
+    }
+
+    /** The environment variable that the step at `ctx` directly follows. */
+    private referenceBefore(ctx: MemberInvocationContext, input: FhirPathValue): string | undefined {
+        const parent = ctx.parentCtx;
+        if (!(parent instanceof InvocationExpressionContext)) return undefined;
+        const target = parent.expression();
+        if (!(target instanceof TermExpressionContext)) return undefined;
+        const term = target.term();
+        if (!(term instanceof ExternalConstantTermContext)) return undefined;
+        const name = this.externalConstantName(term.externalConstant());
+        return this.options.environmentVariables?.[name] === input ? name : undefined;
+    }
+
+    private externalConstantName(ctx: ExternalConstantContext): string {
+        const ident = ctx.identifier();
+        if (ident) return identifierValue(ident);
+        const str = ctx.STRING();
+        return str ? str.getText().slice(1, -1) : ctx.getText();
     }
 
     private extractStringLiteralArg(ctx: ExpressionContext | undefined): string | undefined {
@@ -599,7 +723,7 @@ class FhirPathExpressionVisitor {
         const expr = entire.expression();
         if (!expr) return;
         // Root is evaluated against the configured context type.
-        const result = this.visitExpression(expr, this.contextValue());
+        const result = this.visitExpression(expr, this.rootInput);
         this.root = result.node;
         this.rootValue = result.value;
     }
@@ -626,7 +750,7 @@ class FhirPathExpressionVisitor {
         // Unknown / unhandled — produce a best-effort placeholder so the tree
         // isn't entirely empty, and emit an error.
         const node: JsonNode = attachPosition({ ExpressionType: "UnknownExpression", Name: ctx.getText(), Arguments: [], ReturnType: "" }, ctx);
-        return { node, value: EMPTY_VALUE };
+        return { node, value: UNKNOWN_VALUE };
     }
 
     private opSymbol(ctx: ParserRuleContext, defaultIndex: number): string {
@@ -686,7 +810,7 @@ class FhirPathExpressionVisitor {
             return this.visitInstanceSelector(term.instanceSelector(), input);
         }
         const node: JsonNode = attachPosition({ ExpressionType: "Term", Name: term.getText(), Arguments: [], ReturnType: "" }, term);
-        return { node, value: EMPTY_VALUE };
+        return { node, value: UNKNOWN_VALUE };
     }
 
     private visitInvocationExpression(ctx: InvocationExpressionContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
@@ -734,7 +858,7 @@ class FhirPathExpressionVisitor {
             return { node, value: top };
         }
         const node = attachPosition({ ExpressionType: "Invocation", Name: ctx.getText(), Arguments: [], ReturnType: "" }, ctx);
-        return { node, value: EMPTY_VALUE };
+        return { node, value: UNKNOWN_VALUE };
     }
 
     private visitMember(ctx: MemberInvocationContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
@@ -759,7 +883,10 @@ class FhirPathExpressionVisitor {
 
         // Special root identifier resolution: a bare resource type name as the
         // first segment is treated as that type (e.g. `Patient.name`).
+        const startsPath = input === this.rootInput && ctx.parentCtx instanceof InvocationTermContext;
         if (input.types.length === 0) {
+            // A step on an empty collection finds nothing, whatever its name.
+            if (!startsPath) return { node, value: EMPTY_VALUE };
             const root = this.provider.lookupByTypeName(name);
             if (root) {
                 const value: FhirPathValue = { types: [root], isCollection: false };
@@ -776,28 +903,89 @@ class FhirPathExpressionVisitor {
         }
 
         const resolved: TypeModel[] = [];
+        const foundOn: TypeModel[] = [];
+        const missingOn: TypeModel[] = [];
+        let uncertain = false;
         let isArray = false;
-        let anyMatched = false;
+        let choice: string | undefined;
         let choiceSuffixBase: string | undefined;
         for (const t of input.types) {
             const found = this.findElement(t, name);
             if (found) {
-                anyMatched = true;
+                foundOn.push(t);
                 const elt = found.element;
                 if (elt.IsArray) isArray = true;
                 for (const tref of elt.Type) {
-                    const target = this.provider.lookupByTypeName(tref.TypeName);
-                    if (target) resolved.push(target);
+                    resolved.push(this.provider.lookupByTypeName(tref.TypeName) ?? UNKNOWN_TYPE);
                 }
+                if (found.isChoice) choice = `${t.TypeName}.${name}[x]`;
                 if (found.choiceSuffixBase) choiceSuffixBase = found.choiceSuffixBase;
+            } else if (name === "resourceType" && isBaseTypeOf(t, "Resource", this.provider)) {
+                // Not an element of the model, but engines supply it.
+                foundOn.push(t);
+                resolved.push(this.provider.lookupByTypeName("System.String") ?? UNKNOWN_TYPE);
+            } else if (isOpenType(t)) {
+                uncertain = true;
+            } else {
+                missingOn.push(t);
             }
         }
-        if (!anyMatched) {
-            const tNames = input.types.map((t) => displayTypeName(t)).join(" | ");
+
+        const reference = this.referenceBefore(ctx, input);
+        const { position, length } = nodeStart(ctx);
+        const lookup: ElementLookup = {
+            kind: "element",
+            name,
+            position,
+            length,
+            foundOn,
+            missingOn,
+            uncertain,
+            onInput: input === this.rootInput,
+            ...(reference === undefined ? {} : { reference }),
+            ...(input.choice === undefined ? {} : { choice: input.choice }),
+        };
+
+        // A step that names a type selects the items of that type
+        // (`entry.resource.Observation`). No FHIR element starts in upper case.
+        if (foundOn.length === 0 && /^[A-Z]/.test(name)) {
+            const type = this.provider.lookupByTypeName(name);
+            if (type) {
+                const matching = input.types.filter((t) => isBaseTypeOf(t, name, this.provider));
+                if (startsPath && matching.length === 0 && !uncertain && isBaseTypeOf(type, "Resource", this.provider)) {
+                    this.lookups.push({ ...lookup, kind: "input-type" });
+                    this.addDiagnostic({
+                        severity: "error",
+                        code: "input-type-mismatch",
+                        message: `Type '${name}' is not the input type '${joinTypeNames(input.types)}'.`,
+                        ...nodeStart(ctx),
+                    });
+                    return { node, value: EMPTY_VALUE };
+                }
+                const value: FhirPathValue = {
+                    types: matching.length > 0 ? matching : [type],
+                    isCollection: input.isCollection,
+                };
+                node.ReturnType = formatValueType(value);
+                return { node, value };
+            }
+            if (!uncertain) {
+                this.addDiagnostic({
+                    severity: "error",
+                    code: "prop-not-found",
+                    message: `Property '${name}' not found on type '${joinTypeNames(input.types)}'.`,
+                    ...nodeStart(ctx),
+                });
+            }
+            return { node, value: UNKNOWN_VALUE };
+        }
+
+        this.lookups.push(lookup);
+        if (foundOn.length === 0 && !uncertain) {
             this.addDiagnostic({
                 severity: "error",
                 code: "prop-not-found",
-                message: `Property '${name}' not found on type '${tNames}'.`,
+                message: `Property '${name}' not found on type '${joinTypeNames(input.types)}'.`,
                 ...nodeStart(ctx),
             });
         } else if (choiceSuffixBase) {
@@ -814,7 +1002,12 @@ class FhirPathExpressionVisitor {
             });
         }
 
-        const value: FhirPathValue = { types: dedupeTypes(resolved), isCollection: input.isCollection || isArray };
+        if (uncertain) resolved.push(UNKNOWN_TYPE);
+        const value: FhirPathValue = {
+            types: dedupeTypes(resolved),
+            isCollection: input.isCollection || isArray,
+            ...(choice !== undefined && foundOn.length === 1 && !uncertain ? { choice } : {}),
+        };
         node.ReturnType = formatValueType(value);
         return { node, value };
     }
@@ -824,7 +1017,7 @@ class FhirPathExpressionVisitor {
      *  forms: the bare choice name (`effective` -> union of all permitted types)
      *  and a concrete-typed suffix (`effectiveDateTime` -> the single matched
      *  type, flagged via `choiceSuffixBase` so the caller can warn). */
-    private findElement(t: TypeModel, name: string): { element: ElementModel; choiceSuffixBase?: string } | undefined {
+    private findElement(t: TypeModel, name: string): { element: ElementModel; isChoice?: boolean; choiceSuffixBase?: string } | undefined {
         let cur: TypeModel | undefined = t;
         while (cur) {
             for (const e of cur.Elements) {
@@ -835,7 +1028,7 @@ class FhirPathExpressionVisitor {
                     // of every permitted choice type so navigation continues
                     // across all of them.
                     if (name === base) {
-                        return { element: { ElementName: name, Type: e.Type, IsArray: e.IsArray } };
+                        return { element: { ElementName: name, Type: e.Type, IsArray: e.IsArray }, isChoice: true };
                     }
                     if (name.startsWith(base) && name.length > base.length) {
                         // valueQuantity, valueString...
@@ -859,7 +1052,7 @@ class FhirPathExpressionVisitor {
         // identifier it must be `sort` (the only keyword alternative in the grammar).
         const isSortKeyword = !ident;
         const sortArgs = isSortKeyword ? ctx.sortArgument_list() : [];
-        const name = ident ? ident.getText() : "sort";
+        const name = ident ? identifierValue(ident) : "sort";
         const node: JsonNode = attachPosition({ ExpressionType: "FunctionCallExpression", Name: name, Arguments: [], ReturnType: "" }, ctx);
 
         // For sort(), gather expressions from sortArgument nodes (each is expression asc|desc?).
@@ -872,7 +1065,7 @@ class FhirPathExpressionVisitor {
         // Look up the spec definition early so per-argument scope decisions
         // (whether to rebind `$this` for a scoped expression argument) can be
         // driven by `argument.type` rather than a hard-coded function list.
-        const def = functionsByName[name];
+        const def = functionsByName[name] ?? FHIR_FUNCTIONS_BY_NAME.get(name);
 
         // Visit arguments. For each declared `expression` argument (per the
         // spec's "scoped functions" definition), evaluate with $this rebound
@@ -894,9 +1087,10 @@ class FhirPathExpressionVisitor {
             let aggValue: FhirPathValue = EMPTY_VALUE;
             let aggNode: JsonNode | undefined;
             if (argCtxs.length >= 1) {
-                const elementType: FhirPathValue = { types: input.types, isCollection: false };
+                const elementType = this.oneItemOf(input);
                 this.thisStack.push(elementType);
-                this.totalStack.push(initValue);
+                // After the first item, $total is the aggregator's own result.
+                this.totalStack.push(orUnknown(initValue));
                 try {
                     const agg = this.visitExpression(argCtxs[0], elementType);
                     aggValue = agg.value;
@@ -918,8 +1112,18 @@ class FhirPathExpressionVisitor {
                 const argDef = declared.length > 0
                     ? declared[Math.min(i, declared.length - 1)]
                     : undefined;
-                if (isScopedExpressionArg(argDef)) {
-                    const elementType: FhirPathValue = { types: input.types, isCollection: false };
+                if ((name === "ofType" || name === "as" || name === "is") && i === 0) {
+                    // A type specifier, not an expression.
+                    node.Arguments!.push(attachPosition({ ExpressionType: "TypeSpecifier", Name: argCtx.getText(), ReturnType: "" }, argCtx));
+                    argValues.push(EMPTY_VALUE);
+                } else if ((name === "repeat" || name === "repeatAll") && i === 0) {
+                    const arg = this.visitRepeatProjection(argCtx, input);
+                    node.Arguments!.push(arg.node);
+                    argValues.push(arg.value);
+                } else if (isScopedExpressionArg(argDef) || name === "iif") {
+                    // fhirpath.js evaluates the branches of iif() against its
+                    // target too, though the spec types them as collections.
+                    const elementType = this.oneItemOf(input);
                     this.thisStack.push(elementType);
                     try {
                         const arg = this.visitExpression(argCtx, elementType);
@@ -928,7 +1132,7 @@ class FhirPathExpressionVisitor {
                     } finally {
                         this.thisStack.pop();
                     }
-                } else if (name === "defineVariable" && i === 1) {
+                } else if ((name === "defineVariable" && i === 1) || name === "coalesce") {
                     // Special case: `defineVariable`'s value expression is
                     // evaluated against the input collection (the LHS of the
                     // chain), not the lexical `$this`. The spec types it as
@@ -937,6 +1141,7 @@ class FhirPathExpressionVisitor {
                     // input collection. e.g. in
                     // `name.defineVariable('fn', first())` the `first()` operates
                     // on `name` (HumanName), not the root `%context` (Patient).
+                    // coalesce()'s arguments read its target the same way.
                     const arg = this.visitExpression(argCtx, input);
                     node.Arguments!.push(arg.node);
                     argValues.push(arg.value);
@@ -957,7 +1162,7 @@ class FhirPathExpressionVisitor {
                 message: `Function '${name}' is not defined.`,
                 ...nodeStart(ctx),
             });
-            return { node, value: EMPTY_VALUE };
+            return { node, value: UNKNOWN_VALUE };
         }
         node.SpecUrl = def.sectionNumber ? `https://hl7.org/fhirpath/#${def.sectionNumber}` : undefined;
 
@@ -1039,6 +1244,38 @@ class FhirPathExpressionVisitor {
         return { node, value };
     }
 
+    /** Visit the argument of repeat() against every level it reaches: the input,
+     *  then its own results, until no new type appears. Only the last round,
+     *  which has every type, leaves diagnostics and lookups. */
+    private visitRepeatProjection(ctx: ExpressionContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
+        const diagnosticCount = this.diagnostics.length;
+        const lookupCount = this.lookups.length;
+        let level = this.oneItemOf(input);
+        for (;;) {
+            this.diagnostics.length = diagnosticCount;
+            this.lookups.length = lookupCount;
+            this.thisStack.push(level);
+            let result: { node: JsonNode; value: FhirPathValue };
+            try {
+                result = this.visitExpression(ctx, level);
+            } finally {
+                this.thisStack.pop();
+            }
+            const types = dedupeTypes([...level.types, ...result.value.types]);
+            if (types.length === level.types.length) return result;
+            level = { types, isCollection: false };
+        }
+    }
+
+    /** The type a `where()` criterion tests for, when it tests nothing else:
+     *  `resourceType = 'T'`, `$this is T` or `is(T)`. */
+    private typeTestedBy(ctx: ExpressionContext | undefined): TypeModel | undefined {
+        const match = /^(?:resourceType='(\w+)'|'(\w+)'=resourceType|\$thisis(?:FHIR\.)?(\w+)|(?:\$this\.)?is\((?:FHIR\.)?(\w+)\))$/
+            .exec(ctx?.getText() ?? "");
+        const name = match?.slice(1).find((group) => group !== undefined);
+        return name === undefined ? undefined : this.provider.lookupByTypeName(name);
+    }
+
     /** Apply special-case rules first, then fall back to typeMapping. */
     private computeFunctionResultType(
         def: FunctionDef,
@@ -1054,17 +1291,29 @@ class FhirPathExpressionVisitor {
                     return { types: argValues[0].types, isCollection: true };
                 }
                 return { ...input, isCollection: true };
-            case "where":
+            case "where": {
+                const tested = this.typeTestedBy(argCtxs[0]);
+                if (tested) return { types: [tested], isCollection: true };
+                // An entry chosen by search.mode need not hold the searched
+                // type, so go back to the plain Bundle entry.
+                const entry = this.provider.lookupByTypeName("bundle_entry");
+                if (entry && /\bsearch\.mode\b/.test(argCtxs[0]?.getText() ?? "")) {
+                    const types = input.types.map((t) => (isBaseTypeOf(t, entry.TypeName, this.provider) ? entry : t));
+                    return { types: dedupeTypes(types), isCollection: true };
+                }
+                return { ...input, isCollection: true };
+            }
+            case "union":
+            case "combine":
+                return { types: dedupeTypes([...input.types, ...(argValues[0]?.types ?? [])]), isCollection: true };
             case "tail":
             case "skip":
             case "take":
             case "distinct":
             case "intersect":
             case "exclude":
-            case "union":
-            case "combine":
             case "sort":
-                return { types: input.types, isCollection: true };
+                return { ...input, isCollection: true };
             case "coalesce": {
                 // Returns the first non-empty argument; type is the union of all argument types.
                 // The receiver (input) does not contribute to the result type.
@@ -1074,11 +1323,12 @@ class FhirPathExpressionVisitor {
             case "first":
             case "last":
             case "single":
-                return { types: input.types, isCollection: false };
+                return { ...input, isCollection: false };
             case "repeat":
             case "repeatAll":
                 if (argValues.length >= 1) {
-                    return { types: dedupeTypes([...input.types, ...argValues[0].types]), isCollection: true };
+                    // The input itself is not in the result.
+                    return { types: argValues[0].types, isCollection: true };
                 }
                 return { types: input.types, isCollection: true };
             case "iif":
@@ -1102,13 +1352,15 @@ class FhirPathExpressionVisitor {
                     const tm = this.provider.lookupByTypeName(typeArg) ?? this.provider.lookupByTypeName(stripNamespacePrefix(typeArg));
                     if (tm) return { types: [tm], isCollection: name === "ofType" };
                 }
-                return { types: input.types, isCollection: name === "ofType" };
+                return UNKNOWN_VALUE;
             }
-            case "children":
-            case "descendants": {
+            case "descendants":
+                return { ...UNKNOWN_VALUE, isCollection: true };
+            case "children": {
                 // Union of every child element's types of every input type.
                 const all: TypeModel[] = [];
                 for (const t of input.types) {
+                    if (isOpenType(t)) all.push(UNKNOWN_TYPE);
                     let cur: TypeModel | undefined = t;
                     while (cur) {
                         for (const e of cur.Elements) {
@@ -1128,24 +1380,10 @@ class FhirPathExpressionVisitor {
                 return { types: t ? [t] : [], isCollection: true };
             }
             case "resolve": {
-                // Collapses Reference into the union of permitted target types.
-                const out: TypeModel[] = [];
-                for (const t of input.types) {
-                    if (t.TypeName === "Reference") {
-                        const refElement = t.Elements.find((e) => e.ElementName === "reference");
-                        // Walk the original element's TargetProfile via the parent
-                        // ElementTypeModel; without it we fall back to Resource.
-                        if (refElement) {
-                            // No way to recover targetProfile from t here — caller
-                            // must thread it through. Default to Resource.
-                            const r = this.provider.lookupByTypeName("Resource");
-                            if (r) out.push(r);
-                        }
-                    } else {
-                        out.push(t);
-                    }
-                }
-                return { types: dedupeTypes(out), isCollection: input.isCollection };
+                // The target's type is not known: a Reference or canonical may
+                // name any resource, and TargetProfile is not enforced.
+                const r = this.provider.lookupByTypeName("Resource");
+                return { types: [r ?? UNKNOWN_TYPE], isCollection: input.isCollection };
             }
             case "trace":
                 return { ...input };
@@ -1153,9 +1391,8 @@ class FhirPathExpressionVisitor {
                 return { ...input };
             case "type": {
                 // Reflection.type — returns SimpleTypeInfo / ClassInfo from the
-                // FHIRPath type-info schema. We don't model that here; emit empty.
-                const t = this.provider.lookupByTypeName("System.String");
-                return { types: t ? [t] : [], isCollection: false };
+                // FHIRPath type-info schema. We don't model that here.
+                return UNKNOWN_VALUE;
             }
             case "aggregate": {
                 // Result type is the type of the aggregator expression (arg 0),
@@ -1167,7 +1404,9 @@ class FhirPathExpressionVisitor {
         }
 
         // ---- Fall back to typeMapping ----
-        const inputType = input.types[0]; // representative; functions with mismatch are already flagged above
+        // Only a single known input type selects a row of the mapping; otherwise
+        // the declared return type covers every row.
+        const inputType = input.types.length === 1 && input.types[0] !== UNKNOWN_TYPE ? input.types[0] : undefined;
         const resultName = selectFunctionTypeMapping(def, inputType, this.provider) ?? def.returnType;
         return this.materialiseSpecReturn(resultName, def, input, argValues);
     }
@@ -1180,14 +1419,14 @@ class FhirPathExpressionVisitor {
     ): FhirPathValue {
         // "collection" means same type as input but collection cardinality.
         if (resultName === "collection") {
-            return { types: input.types, isCollection: true };
+            return { ...input, isCollection: true };
         }
         if (resultName === "value") {
-            return { types: input.types, isCollection: false };
+            return { ...input, isCollection: false };
         }
         // Unions like "Decimal | Quantity"
         const parts = splitTypeUnion(resultName);
-        if (parts.length === 0) return EMPTY_VALUE;
+        if (parts.length === 0) return UNKNOWN_VALUE;
         const types: TypeModel[] = [];
         for (const p of parts) {
             const t = resolveSpecType(p, this.provider);
@@ -1204,7 +1443,7 @@ class FhirPathExpressionVisitor {
 
     private visitIndexer(ctx: IndexerExpressionContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
         const lhs = this.visitExpression(ctx.expression(0), input);
-        const idx = this.visitExpression(ctx.expression(1), this.contextValue());
+        const idx = this.visitExpression(ctx.expression(1), input);
         // Index must be Integer
         if (idx.value.types.length > 0) {
             const ok = idx.value.types.some((t) => specTypeMatches("Integer", t, this.provider));
@@ -1217,7 +1456,7 @@ class FhirPathExpressionVisitor {
                 });
             }
         }
-        const value: FhirPathValue = { types: lhs.value.types, isCollection: false };
+        const value: FhirPathValue = { ...lhs.value, isCollection: false };
         const node: JsonNode = attachPosition({ ExpressionType: "IndexerExpression", Name: "[]", Arguments: [lhs.node, idx.node], ReturnType: formatValueType(value) }, ctx);
         return { node, value };
     }
@@ -1269,7 +1508,10 @@ class FhirPathExpressionVisitor {
                 });
             }
         }
-        const value = this.materialiseOperationResult(resultTypeName, left.value, right.value);
+        let value = this.materialiseOperationResult(resultTypeName, left.value, right.value);
+        // When an operand can have several types, another overload may apply.
+        const isAmbiguous = [left.value, right.value].some((v) => v.types.length !== 1 || v.types[0] === UNKNOWN_TYPE);
+        if (isAmbiguous && new Set(overloads.map((o) => o.returnType)).size > 1) value = orUnknown(value);
         const node: JsonNode = attachPosition({
             ExpressionType: nodeType,
             Name: op,
@@ -1281,8 +1523,8 @@ class FhirPathExpressionVisitor {
 
     private materialiseOperationResult(resultTypeName: string | undefined, left: FhirPathValue, right: FhirPathValue): FhirPathValue {
         if (!resultTypeName) {
-            // Default to bool for boolean-ish operators; otherwise unknown.
-            return EMPTY_VALUE;
+            // No overload matched.
+            return UNKNOWN_VALUE;
         }
         if (resultTypeName === "collection") {
             return { types: dedupeTypes([...left.types, ...right.types]), isCollection: true };
@@ -1321,7 +1563,7 @@ class FhirPathExpressionVisitor {
                     ...nodeStart(typeSpec ?? ctx),
                 });
             }
-            const value: FhirPathValue = tm ? { types: [tm], isCollection: input.isCollection } : EMPTY_VALUE;
+            const value: FhirPathValue = tm ? { types: [tm], isCollection: input.isCollection } : UNKNOWN_VALUE;
             const node = attachPosition({
                 ExpressionType: "BinaryExpression",
                 Name: "as",
@@ -1437,7 +1679,7 @@ class FhirPathExpressionVisitor {
         // surrounding `select()`/`where()` is applied by that enclosing call.
         const value: FhirPathValue = targetType
             ? { types: [targetType], isCollection: false }
-            : EMPTY_VALUE;
+            : UNKNOWN_VALUE;
         node.ReturnType = formatValueType(value);
         return { node, value };
     }
@@ -1508,9 +1750,7 @@ class FhirPathExpressionVisitor {
     }
 
     private visitExternalConstant(ctx: ExternalConstantContext): { node: JsonNode; value: FhirPathValue } {
-        const ident = ctx.identifier();
-        const str = ctx.STRING();
-        const name = ident ? ident.getText() : (str ? str.getText().slice(1, -1) : ctx.getText());
+        const name = this.externalConstantName(ctx);
         const node: JsonNode = attachPosition({ ExpressionType: "VariableRefExpression", Name: name, ReturnType: "" }, ctx);
 
         const provided = this.dynamicEnvironmentVariables[name];
@@ -1542,9 +1782,11 @@ class FhirPathExpressionVisitor {
                 val = this.options.resource ?? this.resourceFallback();
             } else if (name === "rootResource") {
                 val = this.options.rootResource ?? this.options.resource ?? this.resourceFallback();
-            } else {
+            } else if (name === "context") {
                 // %context — the initial input scope to the expression.
-                val = this.contextValue();
+                val = this.rootInput;
+            } else {
+                val = UNKNOWN_VALUE;
             }
             node.ReturnType = formatValueType(val);
             return { node, value: val };
@@ -1555,7 +1797,7 @@ class FhirPathExpressionVisitor {
             message: `Environment variable '%${name}' is not declared. Its type cannot be determined.`,
             ...nodeStart(ctx),
         });
-        return { node, value: EMPTY_VALUE };
+        return { node, value: UNKNOWN_VALUE };
     }
 }
 
@@ -1614,6 +1856,8 @@ export function runVisitor(
             expectedReturnIsCollection: false,
             diagnostics: [],
             syntaxErrors,
+            returnValue: UNKNOWN_VALUE,
+            lookups: [],
         };
     }
 
@@ -1625,5 +1869,7 @@ export function runVisitor(
         expectedReturnIsCollection: visitor.rootValue.isCollection,
         diagnostics: visitor.diagnostics,
         syntaxErrors,
+        returnValue: visitor.rootValue,
+        lookups: visitor.lookups,
     };
 }
