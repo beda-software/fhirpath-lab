@@ -920,8 +920,8 @@ class FhirPathExpressionVisitor {
                 }
                 if (found.isChoice) choice = `${t.TypeName}.${name}[x]`;
                 if (found.choiceSuffixBase) choiceSuffixBase = found.choiceSuffixBase;
-            } else if (name === "resourceType" && isBaseTypeOf(t, "Resource", this.provider)) {
-                // Not an element of the model, but engines supply it.
+            } else if (name === "resourceType" && (isOpenType(t) || isBaseTypeOf(t, "Resource", this.provider))) {
+                // Not an element of the model, but engines supply it on every resource.
                 foundOn.push(t);
                 resolved.push(this.provider.lookupByTypeName("System.String") ?? UNKNOWN_TYPE);
             } else if (isOpenType(t)) {
