@@ -691,6 +691,17 @@ describe("FHIRPath validator visitor", () => {
         ])("reports the unknown type in %s", (expression, name) => {
             expect(check(expression, "Observation").codes).toEqual([["unknown-type", name]]);
         });
+
+        // `%factory` is a FHIR addition: https://hl7.org/fhir/fhirpath.html#factory
+        it.each(["HumanName", "Patient", "FHIR.HumanName"])("reads %s in %%factory.create() as a type", (type) => {
+            const names = check(`%factory.create(${type})`, "Observation").codes.map(([, name]) => name);
+            expect(names).not.toContain(type);
+            expect(names).not.toContain(type.replace("FHIR.", ""));
+        });
+
+        it("reads the argument of another create() as a path", () => {
+            expect(check("create(HumanName)", "Observation").codes).toContainEqual(["prop-not-found", "HumanName"]);
+        });
     });
 
     // Each result is the one fhirpath.js 4.10.1 and 5.0.0 give.

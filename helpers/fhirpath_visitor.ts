@@ -669,14 +669,19 @@ class FhirPathExpressionVisitor {
 
     /** The environment variable that the step at `ctx` directly follows. */
     private referenceBefore(ctx: MemberInvocationContext, input: FhirPathValue): string | undefined {
+        const name = this.externalConstantBefore(ctx);
+        return name !== undefined && this.options.environmentVariables?.[name] === input ? name : undefined;
+    }
+
+    /** The name, without the `%`, of the external constant that an invocation directly follows. */
+    private externalConstantBefore(ctx: InvocationContext): string | undefined {
         const parent = ctx.parentCtx;
         if (!(parent instanceof InvocationExpressionContext)) return undefined;
         const target = parent.expression();
         if (!(target instanceof TermExpressionContext)) return undefined;
         const term = target.term();
         if (!(term instanceof ExternalConstantTermContext)) return undefined;
-        const name = this.externalConstantName(term.externalConstant());
-        return this.options.environmentVariables?.[name] === input ? name : undefined;
+        return this.externalConstantName(term.externalConstant());
     }
 
     private externalConstantName(ctx: ExternalConstantContext): string {
@@ -1068,6 +1073,9 @@ class FhirPathExpressionVisitor {
         // to each input element; everything else is evaluated in the current
         // lexical scope.
         const argValues: FhirPathValue[] = [];
+        // `%factory.create(HumanName)`: https://hl7.org/fhir/fhirpath.html#factory
+        const isFactoryCreate = name === "create"
+            && this.externalConstantBefore(ctx.parentCtx as InvocationContext) === "factory";
         if (name === "aggregate") {
             // aggregate(aggregator : expression, init : value):
             //  - `init` is evaluated in the current lexical scope (not lambda).
@@ -1115,7 +1123,7 @@ class FhirPathExpressionVisitor {
                 const argDef = declared.length > 0
                     ? declared[Math.min(i, declared.length - 1)]
                     : undefined;
-                if ((name === "ofType" || name === "as" || name === "is") && i === 0) {
+                if ((name === "ofType" || name === "as" || name === "is" || isFactoryCreate) && i === 0) {
                     // The argument names a type, so it is not evaluated: keep
                     // its node, but not what visiting it as a path reports.
                     const reported = this.diagnostics.length;
@@ -1296,7 +1304,7 @@ class FhirPathExpressionVisitor {
         }
     }
 
-    /** The type that the argument of `ofType()`, `as()` or `is()` names. */
+    /** The type that the argument of `ofType()`, `as()`, `is()` or `%factory.create()` names. */
     private typeNamedBy(ctx: ExpressionContext): TypeModel | undefined {
         const name = ctx.getText().replace(/`/g, "");
         return this.provider.lookupByTypeName(name)
