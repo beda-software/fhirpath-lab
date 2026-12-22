@@ -647,6 +647,21 @@ describe("FHIRPath validator visitor", () => {
             expect(r.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
             expect(r.expectedReturnType).toBe("string");
         });
+
+        it("aggregate() with too many arguments reports their number, and checks them", () => {
+            const r = validateFhirpathExpression(
+                "(1 | 2 | 3).aggregate($this + $total, 0, nam)",
+                {
+                    fhirVersion: "r4",
+                    contextType: "Patient",
+                },
+            );
+            expect(r.diagnostics.map((d) => [d.code, d.expression])).toEqual([
+                ["prop-not-found", "nam"],
+                ["func-arity", "aggregate($this + $total, 0, nam)"],
+            ]);
+            expect(r.expectedReturnType).toBe("integer");
+        });
     });
 
     // What the checker reports, and the type of the result.

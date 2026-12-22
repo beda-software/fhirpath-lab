@@ -1099,6 +1099,13 @@ class FhirPathExpressionVisitor {
             // Push args back onto the AST in source order.
             if (aggNode) { node.Arguments!.push(aggNode); argValues.push(aggValue); }
             if (initNode) { node.Arguments!.push(initNode); argValues.push(initValue); }
+            // Arguments after init are an arity error, but are still checked,
+            // in the current lexical scope.
+            for (const extraCtx of argCtxs.slice(2)) {
+                const extra = this.visitExpression(extraCtx, this.currentScopeValue());
+                node.Arguments!.push(extra.node);
+                argValues.push(extra.value);
+            }
         } else {
             const declared = def?.arguments ?? [];
             for (let i = 0; i < argCtxs.length; i++) {
