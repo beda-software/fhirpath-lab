@@ -1,5 +1,7 @@
 import { validateFhirpathExpression } from "../helpers/fhirpath_validator";
 import { convertFhirPathJsToAst } from "../helpers/fhirpath_ast_converter";
+import { runVisitor, UNKNOWN_TYPE } from "../helpers/fhirpath_visitor";
+import { byTypeName } from "../helpers/models/generated/r4/dictionary";
 import type { JsonNode, fpjsNode } from "../models/FhirpathTesterData";
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const fhirpath = require("fhirpath");
@@ -738,6 +740,32 @@ describe("FHIRPath validator visitor", () => {
             ["Observation", "$this.where(resourceType = 'OperationOutcome').issue"],
         ])("accepts a type that the input of %s can have: %s", (context, expression) => {
             expect(check(expression, context).codes).toEqual([]);
+        });
+    });
+
+    describe("a capitalised name that is not a type", () => {
+        const provider = { lookupByTypeName: (name: string) => byTypeName[name] };
+        const visit = (expression: string, types = [byTypeName["Patient"]]) =>
+            runVisitor(expression, provider, { contextValue: { types, isCollection: false } });
+
+        it.each([
+            ["BirthDate", "BirthDate"],
+            ["name.Family", "Family"],
+            ["Name.family", "Name"],
+            ["HumanName.family", "HumanName"],
+        ])("is looked up as an element, once, in %s", (expression, name) => {
+            const { lookups, returnValue } = visit(expression);
+            expect(lookups.filter(({ missingOn }) => missingOn.length > 0)).toMatchObject([
+                { kind: "element", name, foundOn: [], uncertain: false },
+            ]);
+            expect(lookups.every(({ uncertain }) => !uncertain)).toBe(true);
+            expect(returnValue.types).toEqual([]);
+        });
+
+        it("is an uncertain lookup on a value of unknown type", () => {
+            const { lookups, returnValue } = visit("BirthDate", [UNKNOWN_TYPE]);
+            expect(lookups).toMatchObject([{ name: "BirthDate", uncertain: true }]);
+            expect(returnValue.types).toEqual([UNKNOWN_TYPE]);
         });
     });
 

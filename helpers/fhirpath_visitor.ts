@@ -964,17 +964,16 @@ class FhirPathExpressionVisitor {
                     node.ReturnType = formatValueType(value);
                     return { node, value };
                 }
-                this.lookups.push(lookup);
             }
-            if (!uncertain) {
-                this.addDiagnostic({
-                    severity: "error",
-                    code: "prop-not-found",
-                    message: `Property '${name}' not found on type '${joinTypeNames(input.types)}'.`,
-                    ...nodeStart(ctx),
-                });
-            }
-            return { node, value: UNKNOWN_VALUE };
+            this.lookups.push(lookup);
+            if (uncertain) return { node, value: UNKNOWN_VALUE };
+            this.addDiagnostic({
+                severity: "error",
+                code: "prop-not-found",
+                message: `Property '${name}' not found on type '${joinTypeNames(input.types)}'.`,
+                ...nodeStart(ctx),
+            });
+            return { node, value: EMPTY_VALUE };
         }
 
         this.lookups.push(lookup);
