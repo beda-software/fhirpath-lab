@@ -713,6 +713,11 @@ describe("FHIRPath validator visitor", () => {
             const expression = "repeat(item.defineVariable('x', linkId).where(%x = '1'))";
             expect(check(expression, "QuestionnaireResponse").codes).toEqual([]);
         });
+
+        it.each(["constructor", "toString"])("does not read %%%s from Object.prototype after it", (name) => {
+            const expression = `repeat(item) | %${name}.id`;
+            expect(() => check(expression, "QuestionnaireResponse")).not.toThrow();
+        });
     });
 
     describe("narrowing to a type", () => {

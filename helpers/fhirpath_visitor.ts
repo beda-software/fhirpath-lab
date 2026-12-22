@@ -1271,12 +1271,12 @@ class FhirPathExpressionVisitor {
     private visitRepeatProjection(ctx: ExpressionContext, input: FhirPathValue): { node: JsonNode; value: FhirPathValue } {
         const diagnosticCount = this.diagnostics.length;
         const lookupCount = this.lookups.length;
-        const variables = { ...this.dynamicEnvironmentVariables };
+        const variables = Object.assign(Object.create(null), this.dynamicEnvironmentVariables);
         let level = this.oneItemOf(input);
         for (;;) {
             this.diagnostics.length = diagnosticCount;
             this.lookups.length = lookupCount;
-            this.dynamicEnvironmentVariables = { ...variables };
+            this.dynamicEnvironmentVariables = Object.assign(Object.create(null), variables);
             this.thisStack.push(level);
             let result: { node: JsonNode; value: FhirPathValue };
             try {
