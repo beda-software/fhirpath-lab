@@ -143,6 +143,10 @@ export interface FhirPathValue {
     isCollection: boolean;
     /** The choice element the types come from, e.g. `Observation.value[x]`. */
     choice?: string;
+    /** The target profiles of the Reference elements the value comes from,
+     *  e.g. `subject` of an Observation; set only when every type of those
+     *  elements that `resolve()` can follow is a Reference that lists them. */
+    targetProfiles?: string[];
 }
 
 /** A possible type that is not known. A value lists it beside its known types,
@@ -920,6 +924,8 @@ class FhirPathExpressionVisitor {
         let isArray = false;
         let choice: string | undefined;
         let choiceSuffixBase: string | undefined;
+        // undefined once a type resolve() can follow lists no target profiles.
+        let targetProfiles: string[] | undefined = [];
         for (const t of input.types) {
             const found = this.findElement(t, name);
             if (found) {
@@ -928,6 +934,13 @@ class FhirPathExpressionVisitor {
                 if (elt.IsArray) isArray = true;
                 for (const tref of elt.Type) {
                     resolved.push(this.provider.lookupByTypeName(tref.TypeName) ?? UNKNOWN_TYPE);
+                    // resolve() follows a Reference and a primitive, such as a
+                    // canonical or a string, and skips other complex types.
+                    if (tref.TypeName === "Reference" && tref.TargetProfile?.length) {
+                        targetProfiles?.push(...tref.TargetProfile);
+                    } else if (tref.TypeName === "Reference" || /^[a-z]/.test(tref.TypeName)) {
+                        targetProfiles = undefined;
+                    }
                 }
                 if (found.isChoice) choice = `${t.TypeName}.${name}[x]`;
                 if (found.choiceSuffixBase) choiceSuffixBase = found.choiceSuffixBase;
@@ -1020,6 +1033,7 @@ class FhirPathExpressionVisitor {
             types: dedupeTypes(resolved),
             isCollection: input.isCollection || isArray,
             ...(choice !== undefined && foundOn.length === 1 && !uncertain ? { choice } : {}),
+            ...(targetProfiles?.length ? { targetProfiles: [...new Set(targetProfiles)] } : {}),
         };
         node.ReturnType = formatValueType(value);
         return { node, value };
@@ -1426,7 +1440,12 @@ class FhirPathExpressionVisitor {
                 }
                 const tm = argCtxs[0] && this.typeNamedBy(argCtxs[0]);
                 if (!tm) return UNKNOWN_VALUE;
-                const value: FhirPathValue = { types: [tm], isCollection: name === "ofType" };
+                const value: FhirPathValue = {
+                    types: [tm],
+                    isCollection: name === "ofType",
+                    // ofType(Reference) on a choice keeps where its References point.
+                    ...(tm.TypeName === "Reference" && input.targetProfiles ? { targetProfiles: input.targetProfiles } : {}),
+                };
                 // A FHIR primitive passes as its System type, and keeps its
                 // own elements, such as `extension`.
                 return tm.TypeName.startsWith("System.") ? orUnknown(value) : value;
