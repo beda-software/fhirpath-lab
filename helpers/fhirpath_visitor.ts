@@ -230,6 +230,18 @@ export interface VisitorOptions {
      *  Bundle when evaluating an expression rooted at one of its entries).
      *  When omitted, defaults to `resource`. */
     rootResource?: FhirPathValue;
+    /** Types a call to a function the spec does not define, such as one an
+     *  engine's host adds. Returning undefined keeps the "not defined"
+     *  diagnostic and an unknown result. */
+    resolveFunction?: (call: FunctionResolverCall) => FhirPathValue | undefined;
+}
+
+/** What `resolveFunction` is told about a call. */
+export interface FunctionResolverCall {
+    name: string;
+    input: FhirPathValue;
+    /** Each argument's text as the parser gives it, and its value. */
+    arguments: { text: string; value: FhirPathValue }[];
 }
 
 /** Result returned by `runVisitor`. */
@@ -1190,6 +1202,15 @@ class FhirPathExpressionVisitor {
             }
         }
 
+        const resolved = def ? undefined : this.options.resolveFunction?.({
+            name,
+            input,
+            arguments: argCtxs.map((argCtx, i) => ({ text: argCtx.getText(), value: argValues[i] ?? UNKNOWN_VALUE })),
+        });
+        if (resolved) {
+            node.ReturnType = formatValueType(resolved);
+            return { node, value: resolved };
+        }
         if (!def) {
             this.addDiagnostic({
                 severity: "error",
