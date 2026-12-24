@@ -234,9 +234,10 @@ export interface VisitorOptions {
      *  Bundle when evaluating an expression rooted at one of its entries).
      *  When omitted, defaults to `resource`. */
     rootResource?: FhirPathValue;
-    /** Types a call to a function the spec does not define, such as one an
-     *  engine's host adds. Returning undefined keeps the "not defined"
-     *  diagnostic and an unknown result. */
+    /** Types a call to any function, such as one an engine's host adds or
+     *  types itself. Its result replaces the checker's own typing. Returning
+     *  undefined keeps the checker's typing, or, for a function the spec does
+     *  not define, the "not defined" diagnostic and an unknown result. */
     resolveFunction?: (call: FunctionResolverCall) => FhirPathValue | undefined;
 }
 
@@ -1216,7 +1217,7 @@ class FhirPathExpressionVisitor {
             }
         }
 
-        const resolved = def ? undefined : this.options.resolveFunction?.({
+        const resolved = this.options.resolveFunction?.({
             name,
             input,
             arguments: argCtxs.map((argCtx, i) => ({ text: argCtx.getText(), value: argValues[i] ?? UNKNOWN_VALUE })),
